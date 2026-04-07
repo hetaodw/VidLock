@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Encrypted Video Player</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      background: #0a0a0a;
+      color: #fff;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+    }
+    .container {
+      width: 100%;
+      max-width: 1200px;
+      padding: 20px;
+    }
+    h1 {
+      text-align: center;
+      margin-bottom: 20px;
+      font-size: 1.5rem;
+      color: #888;
+    }
+    .player-wrapper {
+      position: relative;
+      width: 100%;
+      background: #000;
+      border-radius: 8px;
+      overflow: hidden;
+    }
+    video {
+      width: 100%;
+      max-height: 80vh;
+      display: block;
+    }
+    .status {
+      text-align: center;
+      padding: 20px;
+      color: #666;
+    }
+    .error {
+      color: #e74c3c;
+      padding: 40px;
+      text-align: center;
+    }
+    .error h2 { margin-bottom: 10px; }
+    .loading {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      padding: 40px;
+    }
+    .spinner {
+      width: 24px;
+      height: 24px;
+      border: 2px solid #333;
+      border-top-color: #fff;
+      border-radius: 50%;
+      animation: spin 1s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .info {
+      position: absolute;
+      bottom: 10px;
+      right: 10px;
+      background: rgba(0,0,0,0.7);
+      padding: 5px 10px;
+      border-radius: 4px;
+      font-size: 12px;
+      color: #888;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>Encrypted Video Player</h1>
+    <div id="content">
+      <div class="loading">
+        <div class="spinner"></div>
+        <span>Loading...</span>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const IV_LENGTH = 12;
+    const AUTH_TAG_LENGTH = 16;
+    const CHUNK_SIZE = 256 * 1024;
+    const ENCRYPTED_CHUNK_SIZE = CHUNK_SIZE + 16;
+
+    const urlParams = new URLSearchParams(window.location.search);
+    const token = urlParams.get('token');
+    const videoId = urlParams.get('id');
+
+    if (!token || !videoId) {
+      showError('Missing token or video ID');
+    } else {
+      initPlayer();
+    }
+
+    async function initPlayer() {
+      try {
+        const response = await fetch('/api/decrypt-token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token })
+        });
+
+        if (!response.ok) {
+          const err = await response.json();
+          throw new Error(err.error || 'Failed to decrypt token');
+        }
+
+        const keyData = await response.json();
+        await startPlayer(keyData);
+      } catch (error) {
+        showError(error.message);
+      }
+    }
+
+    async function startPlayer(keyData) {
+      const videoPath = `/videos/${keyData.videoId}.enc`;
+      
+      let headerInfo = null;
+      try {
+        const headResp = await fetch(videoPath, { method: 'HEAD' });
+        const totalSize = parseInt(headResp.headers.get('content-length'), 10);
+        
+        const headerSize = 8 + 16 + 16 + 4;
+        const headerBuffer = await fetchRange(videoPath, 0, headerSize + 12 + 100);
+        
+        const magic = headerBuffer.slice(0, 8).toString('ascii');
+        if (magic !== 'VENC002') {
+          throw new Error('Invalid file format');
+        }
+        
+        const metadataLen = headerBuffer.readUInt32BE(8 + 16 + 16);
+        
+        headerInfo = {
+          totalSize,
+          headerSize: headerSize + 12,
+          metadataLen,
+          dataStart: headerSize + 12 + metadataLen
+        };
+      } catch (error) {
+        showError('Failed to load video: ' + error.message);
+        return;
+      }
+
+      const content = document.getElementById('content');
+      content.innerHTML = `
+        <div class="player-wrapper">
+          <video id="video" controls autoplay></video>
+          <div class="info" id="info">Decrypting...</div>
+        </div>
+      `;
+
+      const video = document.getElementById('video');
+      const info = document.getElementById('info');
+
+      const key = await crypto.subtle.importKey(
+        'raw',
+        Uint8Array.from(atob(keyData.dek), c => c.charCodeAt(0)),
+        { name: 'AES-GCM' },
+        false,
+        ['decrypt']
+      );
+
+      const baseIv = Uint8Array.from(atob(keyData.baseIv), c => c.charCodeAt(0));
+
+      const mediaSource = new MediaSource();
+      video.src = URL.createObjectURL(mediaSource);
+
+      mediaSource.addEventListener('sourceopen', async () => {
+        const sourceBuffer = mediaSource.addSourceBuffer('video/mp4; codecs="avc1.42E01E, mp4a.40.2"');
+        
+        let chunkIndex = 0;
+        const totalChunks = Math.ceil((headerInfo.totalSize - headerInfo.dataStart) / ENCRYPTED_CHUNK_SIZE);
+        let isAppending = false;
+        const pendingChunks = [];
+
+        sourceBuffer.addEventListener('updateend', () => {
+          isAppending = false;
+          if (pendingChunks.length > 0) {
+            appendChunk(pendingChunks.shift());
+          }
+        });
+
+        function appendChunk(chunk) {
+          if (isAppending) {
+            pendingChunks.push(chunk);
+            return;
+          }
+          isAppending = true;
+          sourceBuffer.appendBuffer(chunk);
+        }
+
+        async function decryptChunk(encryptedChunk, index) {
+          const iv = new Uint8Array(IV_LENGTH);
+          for (let i = 0; i < IV_LENGTH; i++) {
+            iv[i] = baseIv[i];
+          }
+          
+          const counter = new Uint8Array(4);
+          const view = new DataView(counter.buffer);
+          view.setUint32(0, index, false);
+          for (let i = 0; i < 4; i++) {
+            iv[IV_LENGTH - 4 + i] ^= counter[i];
+          }
+
+          const encrypted = encryptedChunk.slice(0, -AUTH_TAG_LENGTH);
+          const authTag = encryptedChunk.slice(-AUTH_TAG_LENGTH);
+          const combined = new Uint8Array(encrypted.length + AUTH_TAG_LENGTH);
+          combined.set(encrypted, 0);
+          combined.set(authTag, encrypted.length);
+
+          return await crypto.subtle.decrypt(
+            { name: 'AES-GCM', iv: iv, tagLength: 128 },
+            key,
+            combined
+          );
+        }
+
+        async function loadChunk() {
+          if (chunkIndex >= totalChunks) {
+            mediaSource.endOfStream();
+            info.textContent = 'Complete';
+            return;
+          }
+
+          const start = headerInfo.dataStart + (chunkIndex * ENCRYPTED_CHUNK_SIZE);
+          const end = Math.min(start + ENCRYPTED_CHUNK_SIZE - 1, headerInfo.totalSize - 1);
+
+          try {
+            const encryptedChunk = await fetchRange(videoPath, start, end);
+            const decrypted = await decryptChunk(encryptedChunk, chunkIndex);
+            
+            appendChunk(new Uint8Array(decrypted));
+            
+            chunkIndex++;
+            info.textContent = `Chunk ${chunkIndex}/${totalChunks}`;
+
+            if (chunkIndex < 5) {
+              setTimeout(loadChunk, 0);
+            }
+          } catch (error) {
+            console.error('Chunk error:', error);
+          }
+        }
+
+        video.addEventListener('timeupdate', () => {
+          const buffered = sourceBuffer.buffered;
+          const currentTime = video.currentTime;
+          let needsMore = true;
+
+          for (let i = 0; i < buffered.length; i++) {
+            if (currentTime >= buffered.start(i) && currentTime <= buffered.end(i) - 10) {
+              needsMore = false;
+              break;
+            }
+          }
+
+          if (needsMore && !isAppending && chunkIndex < totalChunks) {
+            loadChunk();
+          }
+        });
+
+        for (let i = 0; i < 3; i++) {
+          await loadChunk();
+        }
+      });
+    }
+
+    async function fetchRange(url, start, end) {
+      const response = await fetch(url, {
+        headers: { 'Range': `bytes=${start}-${end}` }
+      });
+      const buffer = await response.arrayBuffer();
+      return new Uint8Array(buffer);
+    }
+
+    function showError(message) {
+      document.getElementById('content').innerHTML = `
+        <div class="error">
+          <h2>Error</h2>
+          <p>${message}</p>
+        </div>
+      `;
+    }
+  </script>
+</body>
+</html>

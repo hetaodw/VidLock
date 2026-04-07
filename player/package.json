@@ -1,0 +1,11 @@
+{
+  "name": "video-player",
+  "version": "1.0.0",
+  "description": "Encrypted video player server",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {}
+}

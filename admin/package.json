@@ -1,0 +1,10 @@
+{
+  "name": "video-admin",
+  "version": "1.0.0",
+  "description": "Video encryption admin tool",
+  "type": "module",
+  "main": "encrypt.js",
+  "scripts": {
+    "start": "node encrypt.js"
+  }
+}

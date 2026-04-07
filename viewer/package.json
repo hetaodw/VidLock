@@ -1,0 +1,10 @@
+{
+  "name": "video-viewer",
+  "version": "1.0.0",
+  "description": "Encrypted video viewer",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  }
+}
