@@ -1,0 +1,11 @@
+{
+  "name": "video-encryptor",
+  "version": "1.0.0",
+  "description": "MP4 video encryption tool",
+  "type": "module",
+  "main": "encrypt.js",
+  "scripts": {
+    "encrypt": "node encrypt.js"
+  },
+  "dependencies": {}
+}

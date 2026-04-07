@@ -1,0 +1,13 @@
+node_modules/
+*.log
+.env
+.DS_Store
+admin/videos/
+admin/licenses/
+admin/admin.config
+viewer/videos/
+viewer/licenses/
+server/videos/
+*.enc
+*.license
+.trae/
