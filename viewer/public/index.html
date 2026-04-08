@@ -27,7 +27,7 @@
       margin-bottom: 20px;
     }
     .panel h2 { font-size: 1rem; color: #888; margin-bottom: 15px; }
-    .file-list { display: flex; flex-wrap: wrap; gap: 10px; }
+    .file-list { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 15px; }
     .file-item {
       padding: 10px 15px;
       background: rgba(255,255,255,0.1);
@@ -99,16 +99,21 @@
       border-color: #e74c3c;
     }
     .license-info p { margin: 5px 0; font-size: 0.9rem; }
-    .import-zone {
+    .upload-zone {
       border: 2px dashed rgba(255,255,255,0.2);
       border-radius: 12px;
-      padding: 40px;
+      padding: 30px;
       text-align: center;
       cursor: pointer;
       transition: all 0.3s;
+      margin-top: 10px;
     }
-    .import-zone:hover { border-color: #3a7bd5; background: rgba(255,255,255,0.05); }
-    .import-zone p { color: #888; margin-top: 10px; }
+    .upload-zone:hover { border-color: #3a7bd5; background: rgba(255,255,255,0.05); }
+    .upload-zone p { color: #888; margin-top: 10px; font-size: 0.9rem; }
+    .upload-zone.dragover { border-color: #2ecc71; background: rgba(46, 204, 113, 0.1); }
+    .upload-icon { font-size: 2rem; margin-bottom: 10px; }
+    .uploading { color: #f39c12; }
+    .upload-success { color: #2ecc71; }
   </style>
 </head>
 <body>
@@ -119,20 +124,22 @@
     
     <div id="setup-panel">
       <div class="panel">
-        <h2>1. 选择许可证文件</h2>
+        <h2>1. 许可证文件</h2>
         <div id="license-list" class="file-list"></div>
-        <div class="import-zone" id="import-license">
-          <div>📁 拖拽许可证文件到此处或点击选择</div>
+        <div class="upload-zone" id="upload-license">
+          <div class="upload-icon">📄</div>
+          <div>点击或拖拽上传许可证文件</div>
           <p>支持 .license 文件</p>
           <input type="file" id="license-input" accept=".license" hidden>
         </div>
       </div>
       
       <div class="panel">
-        <h2>2. 选择加密视频</h2>
+        <h2>2. 加密视频文件</h2>
         <div id="video-list" class="file-list"></div>
-        <div class="import-zone" id="import-video">
-          <div>📁 拖拽视频文件到此处或点击选择</div>
+        <div class="upload-zone" id="upload-video">
+          <div class="upload-icon">🎬</div>
+          <div>点击或拖拽上传视频文件</div>
           <p>支持 .enc 文件</p>
           <input type="file" id="video-input" accept=".enc" hidden>
         </div>
@@ -165,7 +172,6 @@
     const AUTH_TAG_LENGTH = 16;
     const CHUNK_SIZE = 256 * 1024;
     const ENCRYPTED_CHUNK_SIZE = CHUNK_SIZE + 16;
-    const MAGIC_HEADER = 'VENC003';
     
     let selectedLicense = null;
     let selectedVideo = null;
@@ -183,68 +189,91 @@
       status: document.getElementById('status'),
       videoName: document.getElementById('video-name'),
       licenseExpire: document.getElementById('license-expire'),
-      importLicense: document.getElementById('import-license'),
-      importVideo: document.getElementById('import-video'),
+      uploadLicense: document.getElementById('upload-license'),
+      uploadVideo: document.getElementById('upload-video'),
       licenseInput: document.getElementById('license-input'),
       videoInput: document.getElementById('video-input')
     };
     
     async function loadFiles() {
-      const [licensesRes, videosRes] = await Promise.all([
-        fetch('/api/list-licenses'),
-        fetch('/api/list-videos')
-      ]);
-      
-      const licenses = await licensesRes.json();
-      const videos = await videosRes.json();
-      
-      elements.licenseList.innerHTML = '';
-      licenses.licenses.forEach(l => {
-        const item = document.createElement('div');
-        item.className = 'file-item';
-        item.textContent = l.name;
-        item.onclick = () => selectLicense(l.path, item);
-        elements.licenseList.appendChild(item);
-      });
-      
-      elements.videoList.innerHTML = '';
-      videos.videos.forEach(v => {
-        const item = document.createElement('div');
-        item.className = 'file-item';
-        item.textContent = v.name;
-        item.onclick = () => selectVideo(v.path, item);
-        elements.videoList.appendChild(item);
-      });
+      try {
+        const [licensesRes, videosRes] = await Promise.all([
+          fetch('/api/list-licenses'),
+          fetch('/api/list-videos')
+        ]);
+        
+        const licenses = await licensesRes.json();
+        const videos = await videosRes.json();
+        
+        elements.licenseList.innerHTML = '';
+        if (licenses.licenses.length > 0) {
+          licenses.licenses.forEach(l => {
+            const item = document.createElement('div');
+            item.className = 'file-item';
+            item.textContent = l.name;
+            item.onclick = () => selectLicense(l.path, item);
+            elements.licenseList.appendChild(item);
+          });
+        } else {
+          elements.licenseList.innerHTML = '<span style="color:#666;font-size:0.9rem">暂无许可证文件</span>';
+        }
+        
+        elements.videoList.innerHTML = '';
+        if (videos.videos.length > 0) {
+          videos.videos.forEach(v => {
+            const item = document.createElement('div');
+            item.className = 'file-item';
+            item.textContent = v.name;
+            item.onclick = () => selectVideo(v.path, item);
+            elements.videoList.appendChild(item);
+          });
+        } else {
+          elements.videoList.innerHTML = '<span style="color:#666;font-size:0.9rem">暂无视频文件</span>';
+        }
+      } catch (error) {
+        console.error('Load files error:', error);
+      }
     }
     
     async function selectLicense(path, element) {
       document.querySelectorAll('#license-list .file-item').forEach(e => e.classList.remove('selected'));
       element.classList.add('selected');
       
+      selectedLicense = path;
+      
       try {
-        const content = await window.electron.readFile(path);
-        const response = await fetch('/api/verify-license', {
+        const content = await fetch('/api/verify-license', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ licenseKey: content })
+          body: JSON.stringify({ licenseKey: await readFileContent(path) })
         });
         
-        const data = await response.json();
+        const data = await content.json();
         
         if (data.error) {
           showLicenseInfo(data.error, true);
-          selectedLicense = null;
           licenseData = null;
         } else {
-          selectedLicense = path;
           licenseData = data;
-          showLicenseInfo(data);
+          showLicenseInfo(licenseData);
         }
         
         checkReady();
       } catch (error) {
         showLicenseInfo('无法读取许可证', true);
+        licenseData = null;
+        checkReady();
       }
+    }
+    
+    async function readFileContent(path) {
+      const response = await fetch('/api/stream', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ videoPath: path, start: 0, end: 10000 })
+      });
+      const buffer = await response.arrayBuffer();
+      return new TextDecoder().decode(buffer);
     }
     
     async function selectVideo(path, element) {
@@ -284,7 +313,75 @@
     }
     
     function checkReady() {
-      elements.playBtn.disabled = !(selectedLicense && selectedVideo && licenseData && videoInfo);
+      elements.playBtn.disabled = !(licenseData && selectedVideo && videoInfo);
+    }
+    
+    async function uploadFile(file, type) {
+      const formData = new FormData();
+      formData.append('file', file);
+      
+      const endpoint = type === 'license' ? '/api/upload-license' : '/api/upload-video';
+      const uploadZone = type === 'license' ? elements.uploadLicense : elements.uploadVideo;
+      
+      uploadZone.classList.add('uploading');
+      uploadZone.querySelector('div:nth-child(2)').textContent = '上传中...';
+      
+      try {
+        const response = await fetch(endpoint, {
+          method: 'POST',
+          body: formData
+        });
+        
+        const result = await response.json();
+        
+        if (result.success) {
+          uploadZone.classList.remove('uploading');
+          uploadZone.classList.add('upload-success');
+          uploadZone.querySelector('div:nth-child(2)').textContent = '✓ 上传成功';
+          
+          setTimeout(() => {
+            uploadZone.classList.remove('upload-success');
+            uploadZone.querySelector('div:nth-child(2)').textContent = type === 'license' ? '点击或拖拽上传许可证文件' : '点击或拖拽上传视频文件';
+            loadFiles();
+          }, 1000);
+          
+          if (type === 'license') {
+            selectedLicense = result.path;
+            const content = await readFileContent(result.path);
+            const verifyRes = await fetch('/api/verify-license', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ licenseKey: content })
+            });
+            const data = await verifyRes.json();
+            if (data.error) {
+              showLicenseInfo(data.error, true);
+              licenseData = null;
+            } else {
+              licenseData = data;
+              showLicenseInfo(data);
+            }
+          } else {
+            selectedVideo = result.path;
+            const infoRes = await fetch('/api/video-info', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ videoPath: result.path })
+            });
+            videoInfo = await infoRes.json();
+          }
+          
+          checkReady();
+        } else {
+          throw new Error(result.error);
+        }
+      } catch (error) {
+        uploadZone.classList.remove('uploading');
+        uploadZone.querySelector('div:nth-child(2)').textContent = '上传失败: ' + error.message;
+        setTimeout(() => {
+          uploadZone.querySelector('div:nth-child(2)').textContent = type === 'license' ? '点击或拖拽上传许可证文件' : '点击或拖拽上传视频文件';
+        }, 2000);
+      }
     }
     
     async function startPlayback() {
@@ -298,42 +395,79 @@
     }
     
     async function initPlayer() {
-      const key = await crypto.subtle.importKey(
-        'raw',
-        Uint8Array.from(atob(licenseData.dek), c => c.charCodeAt(0)),
-        { name: 'AES-GCM' },
-        false,
-        ['decrypt']
-      );
-      
-      const fd = await fetch('/api/stream', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ videoPath: selectedVideo, start: 0, end: videoInfo.headerSize - 1 })
-      });
-      const headerBuffer = new Uint8Array(await fd.arrayBuffer());
-      
-      const salt = headerBuffer.slice(8, 24);
-      const baseIvStart = 8 + 16 + 32 + 4 + videoInfo.metadataLen;
-      const baseIv = headerBuffer.slice(baseIvStart, baseIvStart + IV_LENGTH);
+      const dekBuffer = Uint8Array.from(atob(licenseData.dek), c => c.charCodeAt(0));
       
       const derivedKey = await crypto.subtle.importKey(
         'raw',
-        await crypto.subtle.deriveBits(
-          { name: 'PBKDF2', salt: salt, iterations: 100000, hash: 'SHA-256' },
-          key,
-          256
-        ),
+        dekBuffer,
         { name: 'AES-GCM' },
         false,
         ['decrypt']
       );
+      
+      const headerEnd = videoInfo.headerSize > 0 ? videoInfo.headerSize - 1 : 0;
+      const fd = await fetch('/api/stream', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ videoPath: selectedVideo, start: 0, end: headerEnd })
+      });
+      
+      if (!fd.ok) {
+        throw new Error(`Failed to load video header: ${fd.status}`);
+      }
+      
+      const headerBuffer = new Uint8Array(await fd.arrayBuffer());
+      
+      const salt = headerBuffer.slice(8, 24);
+      const metadataIvStart = 8 + 16 + 16 + 4;
+      const metadataIv = headerBuffer.slice(metadataIvStart, metadataIvStart + IV_LENGTH);
+      const encryptedMetadataStart = metadataIvStart + IV_LENGTH;
+      const encryptedMetadata = headerBuffer.slice(encryptedMetadataStart, encryptedMetadataStart + videoInfo.metadataLen);
+      const baseIvStart = encryptedMetadataStart + videoInfo.metadataLen;
+      const baseIv = headerBuffer.slice(baseIvStart, baseIvStart + IV_LENGTH);
+      
+      let videoMetadata = null;
+      try {
+        const decryptedMeta = await crypto.subtle.decrypt(
+          { name: 'AES-GCM', iv: metadataIv, tagLength: 128 },
+          derivedKey,
+          encryptedMetadata
+        );
+        videoMetadata = JSON.parse(new TextDecoder().decode(decryptedMeta));
+        console.log('Video metadata:', videoMetadata);
+      } catch (e) {
+        console.error('Failed to decrypt metadata:', e);
+      }
       
       const mediaSource = new MediaSource();
       elements.video.src = URL.createObjectURL(mediaSource);
       
       mediaSource.addEventListener('sourceopen', async () => {
-        const sourceBuffer = mediaSource.addSourceBuffer('video/mp4; codecs="avc1.42E01E, mp4a.40.2"');
+        let sourceBuffer;
+        const codecCandidates = [
+          'video/mp4; codecs="avc1.42E01E, mp4a.40.2"',
+          'video/mp4; codecs="avc1.64001F, mp4a.40.2"',
+          'video/mp4; codecs="avc1.4D401F, mp4a.40.2"',
+          'video/mp4; codecs="avc1.42001E, mp4a.40.2"',
+          'video/mp4'
+        ];
+        
+        for (const codec of codecCandidates) {
+          try {
+            if (MediaSource.isTypeSupported(codec)) {
+              sourceBuffer = mediaSource.addSourceBuffer(codec);
+              console.log('Using codec:', codec);
+              break;
+            }
+          } catch (e) {
+            console.warn('Codec not supported:', codec);
+          }
+        }
+        
+        if (!sourceBuffer) {
+          elements.status.innerHTML = '<div style="color:#e74c3c">❌ 不支持的视频格式</div>';
+          return;
+        }
         
         let chunkIndex = 0;
         const totalChunks = Math.ceil((videoInfo.size - videoInfo.headerSize) / ENCRYPTED_CHUNK_SIZE);
@@ -342,6 +476,7 @@
         
         sourceBuffer.addEventListener('updateend', () => {
           isAppending = false;
+          isLoading = false;
           if (pendingChunks.length > 0) {
             appendChunk(pendingChunks.shift());
           }
@@ -381,12 +516,19 @@
           );
         }
         
+        let isLoading = false;
+        let errorCount = 0;
+        const MAX_ERRORS = 3;
+        
         async function loadChunk() {
           if (chunkIndex >= totalChunks) {
             mediaSource.endOfStream();
             elements.status.classList.add('hidden');
             return;
           }
+          
+          if (isLoading) return;
+          isLoading = true;
           
           const start = videoInfo.headerSize + (chunkIndex * ENCRYPTED_CHUNK_SIZE);
           const end = Math.min(start + ENCRYPTED_CHUNK_SIZE - 1, videoInfo.size - 1);
@@ -398,17 +540,48 @@
               body: JSON.stringify({ videoPath: selectedVideo, start, end })
             });
             
+            if (!response.ok) {
+              throw new Error(`HTTP ${response.status}`);
+            }
+            
             const encryptedChunk = new Uint8Array(await response.arrayBuffer());
+            
+            if (encryptedChunk.length === 0) {
+              throw new Error('Empty chunk received');
+            }
+            
             const decrypted = await decryptChunk(encryptedChunk, chunkIndex);
             
             appendChunk(new Uint8Array(decrypted));
             chunkIndex++;
+            errorCount = 0;
             
-            if (chunkIndex < 5) {
-              setTimeout(loadChunk, 0);
+            console.log(`Chunk ${chunkIndex} loaded, total: ${totalChunks}`);
+            
+            if (chunkIndex < totalChunks) {
+              setTimeout(() => {
+                isLoading = false;
+                loadChunk();
+              }, 0);
+            } else {
+              isLoading = false;
             }
           } catch (error) {
             console.error('Chunk error:', error);
+            errorCount++;
+            
+            if (chunkIndex < 5 || errorCount >= MAX_ERRORS) {
+              const isInitPhase = elements.video.readyState === 0;
+              const errorMsg = isInitPhase 
+                ? `❌ 视频初始化失败: ${error.message}<br>请确保视频是 fMP4 格式且许可证匹配`
+                : `❌ 解密失败: ${error.message}<br>可能是许可证与视频不匹配`;
+              elements.status.innerHTML = `<div style="color:#e74c3c">${errorMsg}</div>`;
+              mediaSource.endOfStream(isInitPhase ? 'decode' : 'network');
+              return;
+            }
+            
+            isLoading = false;
+            setTimeout(() => loadChunk(), 1000);
           }
         }
         
@@ -424,83 +597,75 @@
             }
           }
           
-          if (needsMore && !isAppending && chunkIndex < totalChunks) {
+          if (needsMore && !isAppending && !isLoading && chunkIndex < totalChunks) {
             loadChunk();
           }
         });
         
-        for (let i = 0; i < 3; i++) {
-          await loadChunk();
-        }
+        elements.video.addEventListener('canplay', () => {
+          console.log('Video can play');
+          elements.status.classList.add('hidden');
+        });
+        
+        elements.video.addEventListener('playing', () => {
+        console.log('Video playing');
+        elements.status.classList.add('hidden');
+      });
+        
+        elements.video.addEventListener('error', (e) => {
+          console.error('Video error:', e);
+          elements.status.innerHTML = `<div style="color:#e74c3c">❌ 播放错误: ${elements.video.error?.message || '未知错误'}</div>`;
+        });
+        
+        elements.video.addEventListener('waiting', () => {
+          console.log('Video waiting for data');
+        });
+        
+        sourceBuffer.addEventListener('error', (e) => {
+          console.error('SourceBuffer error:', e);
+          elements.status.innerHTML = '<div style="color:#e74c3c">❌ 解码错误</div>';
+        });
+        
+        loadChunk();
       });
     }
     
     elements.playBtn.onclick = startPlayback;
     
-    elements.importLicense.onclick = () => elements.licenseInput.click();
-    elements.importVideo.onclick = () => elements.videoInput.click();
+    elements.uploadLicense.onclick = () => elements.licenseInput.click();
+    elements.uploadVideo.onclick = () => elements.videoInput.click();
     
-    elements.importLicense.ondragover = e => { e.preventDefault(); elements.importLicense.style.borderColor = '#3a7bd5'; };
-    elements.importLicense.ondragleave = () => { elements.importLicense.style.borderColor = ''; };
-    elements.importLicense.ondrop = async e => {
-      e.preventDefault();
-      elements.importLicense.style.borderColor = '';
-      const file = e.dataTransfer.files[0];
-      if (file) await handleLicenseFile(file);
-    };
-    
-    elements.importVideo.ondragover = e => { e.preventDefault(); elements.importVideo.style.borderColor = '#3a7bd5'; };
-    elements.importVideo.ondragleave = () => { elements.importVideo.style.borderColor = ''; };
-    elements.importVideo.ondrop = async e => {
-      e.preventDefault();
-      elements.importVideo.style.borderColor = '';
-      const file = e.dataTransfer.files[0];
-      if (file) await handleVideoFile(file);
-    };
-    
-    elements.licenseInput.onchange = async e => {
-      if (e.target.files[0]) await handleLicenseFile(e.target.files[0]);
-    };
-    
-    elements.videoInput.onchange = async e => {
-      if (e.target.files[0]) await handleVideoFile(e.target.files[0]);
-    };
-    
-    async function handleLicenseFile(file) {
-      const text = await file.text();
-      const response = await fetch('/api/verify-license', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ licenseKey: text.trim() })
+    ['dragover', 'dragleave', 'drop'].forEach(event => {
+      elements.uploadLicense.addEventListener(event, e => {
+        e.preventDefault();
+        if (event === 'dragover') elements.uploadLicense.classList.add('dragover');
+        if (event === 'dragleave') elements.uploadLicense.classList.remove('dragover');
+        if (event === 'drop') {
+          elements.uploadLicense.classList.remove('dragover');
+          const file = e.dataTransfer.files[0];
+          if (file) uploadFile(file, 'license');
+        }
       });
       
-      const data = await response.json();
-      
-      if (data.error) {
-        showLicenseInfo(data.error, true);
-        licenseData = null;
-      } else {
-        licenseData = data;
-        showLicenseInfo(data);
-      }
-      checkReady();
-    }
+      elements.uploadVideo.addEventListener(event, e => {
+        e.preventDefault();
+        if (event === 'dragover') elements.uploadVideo.classList.add('dragover');
+        if (event === 'dragleave') elements.uploadVideo.classList.remove('dragover');
+        if (event === 'drop') {
+          elements.uploadVideo.classList.remove('dragover');
+          const file = e.dataTransfer.files[0];
+          if (file) uploadFile(file, 'video');
+        }
+      });
+    });
     
-    async function handleVideoFile(file) {
-      selectedVideo = file.path || file.name;
-      
-      const buffer = await file.slice(0, 100).arrayBuffer();
-      const header = new Uint8Array(buffer);
-      const metadataLen = new DataView(header.buffer).getUint32(8 + 16 + 32);
-      
-      videoInfo = {
-        size: file.size,
-        metadataLen,
-        headerSize: 8 + 16 + 32 + 4 + metadataLen + IV_LENGTH
-      };
-      
-      checkReady();
-    }
+    elements.licenseInput.onchange = e => {
+      if (e.target.files[0]) uploadFile(e.target.files[0], 'license');
+    };
+    
+    elements.videoInput.onchange = e => {
+      if (e.target.files[0]) uploadFile(e.target.files[0], 'video');
+    };
     
     document.addEventListener('keydown', e => {
       if (e.key === 'PrintScreen') {

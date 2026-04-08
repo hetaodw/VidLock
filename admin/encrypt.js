@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { execSync } from 'child_process';
 import readline from 'readline';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -15,8 +16,8 @@ const SALT_LENGTH = 16;
 const AUTH_TAG_LENGTH = 16;
 
 const CONFIG_FILE = path.join(__dirname, 'admin.config');
-const LICENSES_DIR = path.join(__dirname, 'licenses');
-const VIDEOS_DIR = path.join(__dirname, 'videos');
+const LICENSES_DIR = path.join(__dirname, '..', 'viewer', 'licenses');
+const VIDEOS_DIR = path.join(__dirname, '..', 'viewer', 'videos');
 
 let adminPasswordHash = null;
 
@@ -71,7 +72,7 @@ function generateLicenseKey(videoId, videoKey, expiresAt, machineId = null) {
     createdAt: Date.now()
   };
   
-  const masterKey = crypto.scryptSync(adminPasswordHash.hash, 'license-key', 32);
+  const masterKey = crypto.scryptSync('video-player-2024', 'license-verify', 32);
   const iv = crypto.randomBytes(IV_LENGTH);
   const cipher = crypto.createCipheriv('aes-256-gcm', masterKey, iv, { authTagLength: 16 });
   const encrypted = Buffer.concat([cipher.update(JSON.stringify(licenseData)), cipher.final()]);
@@ -118,11 +119,47 @@ function extractMetadata(inputPath, fileSize) {
   };
 }
 
+function convertToFMP4(inputPath) {
+  console.log('Converting to Fragmented MP4 (fMP4) format for MSE playback...');
+  
+  const tempPath = path.join(path.dirname(inputPath), `fmp4_${Date.now()}_${path.basename(inputPath)}`);
+  
+  try {
+    execSync(`ffmpeg -i "${inputPath}" -c copy -movflags empty_moov+default_base_moof+frag_keyframe "${tempPath}" -y`, {
+      stdio: 'pipe'
+    });
+    
+    const tempStats = fs.statSync(tempPath);
+    
+    if (tempStats.size > 0) {
+      console.log('✓ Converted to fMP4 format successfully');
+      return tempPath;
+    } else {
+      fs.unlinkSync(tempPath);
+      console.log('Warning: fMP4 conversion failed, using original file');
+      return inputPath;
+    }
+  } catch (error) {
+    if (fs.existsSync(tempPath)) {
+      fs.unlinkSync(tempPath);
+    }
+    console.log('Warning: ffmpeg not available or failed, using original file');
+    console.log('Note: MSE requires fMP4 format. Video may not play correctly.');
+    return inputPath;
+  }
+}
+
 async function encryptVideo(inputPath, validityDays = 30) {
-  const stats = fs.statSync(inputPath);
+  const processedPath = convertToFMP4(inputPath);
+  const isTempFile = processedPath !== inputPath;
+  
+  const stats = fs.statSync(processedPath);
   const fileSize = stats.size;
   
   if (fileSize === 0) {
+    if (isTempFile && fs.existsSync(processedPath)) {
+      fs.unlinkSync(processedPath);
+    }
     throw new Error('Input file is empty');
   }
   
@@ -133,7 +170,7 @@ async function encryptVideo(inputPath, validityDays = 30) {
   const derivedKey = crypto.pbkdf2Sync(videoKey, salt, PBKDF2_ITERATIONS, KEY_LENGTH, 'sha256');
   
   const metadataIv = crypto.randomBytes(IV_LENGTH);
-  const metadata = extractMetadata(inputPath, fileSize);
+  const metadata = extractMetadata(processedPath, fileSize);
   const encryptedMetadata = encryptChunk(Buffer.from(JSON.stringify(metadata)), derivedKey, metadataIv);
   
   const baseIv = crypto.randomBytes(IV_LENGTH);
@@ -144,89 +181,96 @@ async function encryptVideo(inputPath, validityDays = 30) {
   
   const outputPath = path.join(VIDEOS_DIR, `${videoId}.enc`);
   
-  console.log(`\nEncrypting: ${inputPath}`);
+  console.log(`\nEncrypting: ${processedPath}`);
   console.log(`Video ID: ${videoId}`);
   
-  await new Promise((resolve, reject) => {
-    const outputStream = fs.createWriteStream(outputPath);
+  try {
+    await new Promise((resolve, reject) => {
+      const outputStream = fs.createWriteStream(outputPath);
+      
+      outputStream.on('error', reject);
+      outputStream.on('finish', resolve);
+      
+      outputStream.write(Buffer.from(MAGIC_HEADER.padEnd(8, '\0'), 'ascii'));
+      outputStream.write(salt);
+      outputStream.write(Buffer.from(videoId, 'hex'));
+      
+      const metadataLenBuffer = Buffer.alloc(4);
+      metadataLenBuffer.writeUInt32BE(encryptedMetadata.length, 0);
+      outputStream.write(metadataLenBuffer);
+      outputStream.write(metadataIv);
+      outputStream.write(encryptedMetadata);
+      outputStream.write(baseIv);
+      
+      const fd = fs.openSync(processedPath, 'r');
+      let bytesRead = 0;
+      let chunkIndex = 0;
+      
+      const writeChunk = () => {
+        if (bytesRead >= fileSize) {
+          fs.closeSync(fd);
+          outputStream.end();
+          return;
+        }
+        
+        const remaining = fileSize - bytesRead;
+        const currentChunkSize = Math.min(CHUNK_SIZE, remaining);
+        const buffer = Buffer.alloc(currentChunkSize);
+        
+        fs.readSync(fd, buffer, 0, currentChunkSize, bytesRead);
+        
+        const iv = Buffer.alloc(IV_LENGTH);
+        baseIv.copy(iv);
+        const counter = Buffer.alloc(4);
+        counter.writeUInt32BE(chunkIndex, 0);
+        for (let i = 0; i < 4; i++) {
+          iv[IV_LENGTH - 4 + i] ^= counter[i];
+        }
+        
+        const encryptedChunk = encryptChunk(buffer, derivedKey, iv);
+        outputStream.write(encryptedChunk);
+        
+        bytesRead += currentChunkSize;
+        chunkIndex++;
+        
+        const progress = ((bytesRead / fileSize) * 100).toFixed(1);
+        process.stdout.write(`\rProgress: ${progress}% (${chunkIndex}/${metadata.totalChunks})`);
+        
+        setImmediate(writeChunk);
+      };
+      
+      writeChunk();
+    });
     
-    outputStream.on('error', reject);
-    outputStream.on('finish', resolve);
+    const expiresAt = Date.now() + (validityDays * 24 * 60 * 60 * 1000);
+    const license = generateLicenseKey(videoId, derivedKey, expiresAt);
     
-    outputStream.write(Buffer.from(MAGIC_HEADER, 'ascii'));
-    outputStream.write(salt);
-    outputStream.write(Buffer.from(videoId, 'hex'));
+    if (!fs.existsSync(LICENSES_DIR)) {
+      fs.mkdirSync(LICENSES_DIR, { recursive: true });
+    }
     
-    const metadataLenBuffer = Buffer.alloc(4);
-    metadataLenBuffer.writeUInt32BE(encryptedMetadata.length, 0);
-    outputStream.write(metadataLenBuffer);
-    outputStream.write(metadataIv);
-    outputStream.write(encryptedMetadata);
-    outputStream.write(baseIv);
+    const licenseFile = path.join(LICENSES_DIR, `${license.licenseId}.license`);
+    fs.writeFileSync(licenseFile, license.licenseKey);
     
-    const fd = fs.openSync(inputPath, 'r');
-    let bytesRead = 0;
-    let chunkIndex = 0;
+    console.log('\n\n✓ Encryption complete!');
+    console.log(`\nEncrypted video: ${outputPath}`);
+    console.log(`License file: ${licenseFile}`);
+    console.log(`License ID: ${license.licenseId}`);
+    console.log(`Valid until: ${new Date(expiresAt).toLocaleString()}`);
     
-    const writeChunk = () => {
-      if (bytesRead >= fileSize) {
-        fs.closeSync(fd);
-        outputStream.end();
-        return;
-      }
-      
-      const remaining = fileSize - bytesRead;
-      const currentChunkSize = Math.min(CHUNK_SIZE, remaining);
-      const buffer = Buffer.alloc(currentChunkSize);
-      
-      fs.readSync(fd, buffer, 0, currentChunkSize, bytesRead);
-      
-      const iv = Buffer.alloc(IV_LENGTH);
-      baseIv.copy(iv);
-      const counter = Buffer.alloc(4);
-      counter.writeUInt32BE(chunkIndex, 0);
-      for (let i = 0; i < 4; i++) {
-        iv[IV_LENGTH - 4 + i] ^= counter[i];
-      }
-      
-      const encryptedChunk = encryptChunk(buffer, derivedKey, iv);
-      outputStream.write(encryptedChunk);
-      
-      bytesRead += currentChunkSize;
-      chunkIndex++;
-      
-      const progress = ((bytesRead / fileSize) * 100).toFixed(1);
-      process.stdout.write(`\rProgress: ${progress}% (${chunkIndex}/${metadata.totalChunks})`);
-      
-      setImmediate(writeChunk);
+    return {
+      videoId,
+      outputPath,
+      licenseId: license.licenseId,
+      licenseFile,
+      expiresAt
     };
-    
-    writeChunk();
-  });
-  
-  const expiresAt = Date.now() + (validityDays * 24 * 60 * 60 * 1000);
-  const license = generateLicenseKey(videoId, videoKey, expiresAt);
-  
-  if (!fs.existsSync(LICENSES_DIR)) {
-    fs.mkdirSync(LICENSES_DIR, { recursive: true });
+  } finally {
+    if (isTempFile && fs.existsSync(processedPath)) {
+      fs.unlinkSync(processedPath);
+      console.log('Temporary file cleaned up');
+    }
   }
-  
-  const licenseFile = path.join(LICENSES_DIR, `${license.licenseId}.license`);
-  fs.writeFileSync(licenseFile, license.licenseKey);
-  
-  console.log('\n\n✓ Encryption complete!');
-  console.log(`\nEncrypted video: ${outputPath}`);
-  console.log(`License file: ${licenseFile}`);
-  console.log(`License ID: ${license.licenseId}`);
-  console.log(`Valid until: ${new Date(expiresAt).toLocaleString()}`);
-  
-  return {
-    videoId,
-    outputPath,
-    licenseId: license.licenseId,
-    licenseFile,
-    expiresAt
-  };
 }
 
 const rl = readline.createInterface({
@@ -287,7 +331,8 @@ async function main() {
     const choice = await question('\n请选择操作: ');
     
     if (choice === '1') {
-      const videoPath = await question('请输入视频文件路径: ');
+      let videoPath = await question('请输入视频文件路径: ');
+      videoPath = videoPath.replace(/^["']|["']$/g, '').trim();
       
       if (!fs.existsSync(videoPath)) {
         console.log('文件不存在');

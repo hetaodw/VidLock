@@ -53,7 +53,62 @@ const MIME_TYPES = {
   '.enc': 'application/octet-stream'
 };
 
-const server = http.createServer((req, res) => {
+function parseMultipart(req) {
+  return new Promise((resolve, reject) => {
+    const boundary = req.headers['content-type'].split('boundary=')[1];
+    if (!boundary) {
+      reject(new Error('No boundary'));
+      return;
+    }
+    
+    const chunks = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      const buffer = Buffer.concat(chunks);
+      const boundaryBuffer = Buffer.from('--' + boundary);
+      const result = {};
+      
+      let start = 0;
+      while (true) {
+        const boundaryIndex = buffer.indexOf(boundaryBuffer, start);
+        if (boundaryIndex === -1) break;
+        
+        const nextBoundary = buffer.indexOf(boundaryBuffer, boundaryIndex + boundaryBuffer.length);
+        if (nextBoundary === -1) break;
+        
+        const part = buffer.slice(boundaryIndex + boundaryBuffer.length + 2, nextBoundary - 2);
+        const headerEnd = part.indexOf('\r\n\r\n');
+        
+        if (headerEnd !== -1) {
+          const header = part.slice(0, headerEnd).toString();
+          const content = part.slice(headerEnd + 4);
+          
+          const nameMatch = header.match(/name="([^"]+)"/);
+          const filenameMatch = header.match(/filename="([^"]+)"/);
+          
+          if (nameMatch) {
+            const name = nameMatch[1];
+            if (filenameMatch) {
+              result[name] = {
+                filename: filenameMatch[1],
+                data: content
+              };
+            } else {
+              result[name] = content.toString().replace(/\r\n$/, '');
+            }
+          }
+        }
+        
+        start = nextBoundary;
+      }
+      
+      resolve(result);
+    });
+    req.on('error', reject);
+  });
+}
+
+const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://localhost:${PORT}`);
   
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -63,6 +118,56 @@ const server = http.createServer((req, res) => {
   if (req.method === 'OPTIONS') {
     res.writeHead(200);
     res.end();
+    return;
+  }
+  
+  if (url.pathname === '/api/upload-license' && req.method === 'POST') {
+    try {
+      const parts = await parseMultipart(req);
+      
+      if (!parts.file || !parts.file.data) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'No file uploaded' }));
+        return;
+      }
+      
+      const filename = parts.file.filename || `license_${Date.now()}.license`;
+      const safeFilename = path.basename(filename);
+      const filepath = path.join(LICENSES_DIR, safeFilename);
+      
+      fs.writeFileSync(filepath, parts.file.data);
+      
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, path: filepath, name: safeFilename }));
+    } catch (error) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: error.message }));
+    }
+    return;
+  }
+  
+  if (url.pathname === '/api/upload-video' && req.method === 'POST') {
+    try {
+      const parts = await parseMultipart(req);
+      
+      if (!parts.file || !parts.file.data) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'No file uploaded' }));
+        return;
+      }
+      
+      const filename = parts.file.filename || `video_${Date.now()}.enc`;
+      const safeFilename = path.basename(filename);
+      const filepath = path.join(VIDEOS_DIR, safeFilename);
+      
+      fs.writeFileSync(filepath, parts.file.data);
+      
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, path: filepath, name: safeFilename }));
+    } catch (error) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: error.message }));
+    }
     return;
   }
   
@@ -124,19 +229,20 @@ const server = http.createServer((req, res) => {
         }
         
         const fd = fs.openSync(videoPath, 'r');
-        const headerBuffer = Buffer.alloc(8 + 16 + 32 + 4);
+        const headerBuffer = Buffer.alloc(8 + 16 + 16 + 4);
         fs.readSync(fd, headerBuffer, 0, headerBuffer.length, 0);
         fs.closeSync(fd);
         
-        const magic = headerBuffer.slice(0, 8).toString('ascii');
+        const magic = headerBuffer.slice(0, 8).toString('ascii').replace(/\0.*$/, '');
         if (magic !== MAGIC_HEADER) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'Invalid video format' }));
           return;
         }
         
-        const videoId = headerBuffer.slice(8 + 16, 8 + 16 + 32).toString('hex');
-        const metadataLen = headerBuffer.readUInt32BE(8 + 16 + 32);
+        const videoId = headerBuffer.slice(8 + 16, 8 + 16 + 16).toString('hex');
+        const metadataLen = headerBuffer.readUInt32BE(8 + 16 + 16);
+        const headerSize = 8 + 16 + 16 + 4 + IV_LENGTH + metadataLen + IV_LENGTH;
         
         const stat = fs.statSync(videoPath);
         
@@ -145,11 +251,11 @@ const server = http.createServer((req, res) => {
           videoId,
           size: stat.size,
           metadataLen,
-          headerSize: 8 + 16 + 32 + 4 + metadataLen + IV_LENGTH
+          headerSize
         }));
       } catch (error) {
         res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Server error' }));
+        res.end(JSON.stringify({ error: 'Server error: ' + error.message }));
       }
     });
     return;
@@ -235,8 +341,7 @@ server.listen(PORT, () => {
   console.log(`\n播放器地址: http://localhost:${PORT}`);
   console.log(`\n许可证目录: ${LICENSES_DIR}`);
   console.log(`视频目录: ${VIDEOS_DIR}`);
-  console.log(`\n提示: 将许可证文件(.license)放入 licenses 目录`);
-  console.log(`      将加密视频(.enc)放入 videos 目录`);
+  console.log(`\n提示: 可直接上传许可证和视频文件`);
   
   setTimeout(() => {
     const platform = process.platform;

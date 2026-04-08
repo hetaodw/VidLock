@@ -117,10 +117,41 @@ video_miexd/
 ## 注意事项
 
 1. **首次使用**: 需要安装 Node.js 18+
-2. **管理员密码**: 请妥善保管，无法找回
-3. **许可证时效**: 过期后需重新生成
-4. **MP4格式**: 建议使用 faststart 处理的视频
-5. **浏览器**: 需要支持 Web Crypto API 的现代浏览器
+2. **FFmpeg**: 必须安装 FFmpeg 并添加到系统 PATH（用于将视频转换为 fMP4 格式）
+3. **管理员密码**: 请妥善保管，无法找回
+4. **许可证时效**: 过期后需重新生成
+5. **视频格式**: 系统会自动将视频转换为 fMP4 格式（MSE 流式播放必需）
+6. **浏览器**: 需要支持 Web Crypto API 的现代浏览器
+
+## 依赖安装
+
+### Node.js
+从 [nodejs.org](https://nodejs.org/) 下载并安装 Node.js 18+
+
+### FFmpeg
+FFmpeg 用于将视频转换为 fMP4 格式，这是 MSE (Media Source Extensions) 流式播放所必需的。
+
+**Windows:**
+```bash
+# 使用 winget
+winget install ffmpeg
+
+# 或使用 Chocolatey
+choco install ffmpeg
+
+# 或从官网下载 https://ffmpeg.org/download.html
+```
+
+**macOS:**
+```bash
+brew install ffmpeg
+```
+
+**Linux:**
+```bash
+sudo apt install ffmpeg  # Debian/Ubuntu
+sudo yum install ffmpeg  # CentOS/RHEL
+```
 
 ## 技术细节
 
